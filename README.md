@@ -37,6 +37,7 @@ A model that only talks to Live's API sees track names and knob values. It chang
 - Live's Compressor: threshold, ratio, attack, release, makeup, knee, dry/wet, model.
 - Any other device parameter, rack macro and mixer control. Load native devices or your installed VST3/AU plugins.
 - Snapshots: every parameter is saved before the first change, and `restore` sets them all back.
+- MIDI notes: read a MIDI track's notes and the chords they form, and rewrite a range, e.g. to correct the chords from «Convert Harmony to New MIDI Track» while keeping the rhythm. One undo step in Live; the old notes are saved and can be written back.
 
 ## Requirements
 

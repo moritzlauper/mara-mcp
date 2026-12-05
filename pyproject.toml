@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mara-mcp"
-version = "0.1.1"
+version = "0.1.2"
 description = "Let Claude, Codex or any MCP client hear and mix your Ableton Live set: per-channel metering, spectrum, references, EQ and compression."
 readme = "README.md"
 requires-python = ">=3.10"

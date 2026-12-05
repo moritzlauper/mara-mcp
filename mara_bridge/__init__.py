@@ -1,5 +1,5 @@
 """MARA MCP: an MCP server that lets Claude Code, Codex or any MCP client hear and change an Ableton Live set."""
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 # The MARA version this bridge is built and tested against: its Python package (pyproject.toml) and the
 # Live remote script and tap that `mara-mcp setup` installs come from the same commit.

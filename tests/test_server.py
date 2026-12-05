@@ -230,3 +230,56 @@ def test_mixer_eq_and_compressor(tmp_path):
     assert comp.p("Ratio").value == pytest.approx(4, abs=0.1)
     assert comp.p("Model").value == 1
     assert "Threshold" in bridge.compressor("Bass")["settings"]
+
+
+class _NotesLive:
+    """SimLive plus one in-memory MIDI clip; the note commands answer only after «reload», like a remote script
+    that was updated while Live kept running."""
+
+    def __init__(self, live):
+        self.live, self.reloaded = live, False
+        self.notes = [[55, 16.0, 2.0, 90, False], [64, 16.0, 2.0, 90, False], [60, 18.0, 2.0, 90, False]]
+
+    def __getattr__(self, name):
+        return getattr(self.live, name)
+
+    def request(self, cmd, **kw):
+        if cmd == "reload":
+            self.reloaded = True
+            return {"reloaded": True}
+        if cmd not in ("clip_notes", "set_clip_notes"):
+            return self.live.request(cmd, **kw)
+        if not self.reloaded:
+            raise RuntimeError(f"unknown command {cmd!r}")
+        lo, hi = kw.get("start", 0.0), kw.get("end", 1e9)
+        inside = [n for n in self.notes if lo <= n[1] < hi]
+        if cmd == "clip_notes":
+            return {"track": "x", "clips": [{"name": "Harmony", "looping": False, "start": 16.0, "end": 32.0,
+                                            "notes": inside}]}
+        self.notes = [n for n in self.notes if n not in inside] + [[*n, False] for n in kw["notes"]]
+        return {"track": "x", "removed": len(inside), "added": len(kw["notes"]), "outside_clips": []}
+
+
+def test_clip_notes_read_rewrite_and_restore(tmp_path):
+    bridge, _ = _bridge(tmp_path)
+    live = bridge._live = _NotesLive(bridge._live)
+    server = br.Server(bridge)
+    data, error = _call(server, "get_clip_notes", track="t0")
+    assert not error and live.reloaded
+    clip = data["clips"][0]
+    assert clip["notes"][0] == [55, "G2", 16.0, 2.0, 90]
+    assert clip["chords"][0] == {"at": 16.0, "until": 18.0, "notes": "G2 E3", "pitch_classes": "G E"}
+
+    data, error = _call(server, "set_clip_notes", track="t0", notes=[
+        {"pitch": "C3", "start": 16, "duration": 2}, {"pitch": 64, "start": 16, "duration": 2, "velocity": 80}])
+    assert not error and data["removed"] == 2 and data["added"] == 2 and data["range_beats"] == [16.0, 18.0]
+    assert sorted(live.notes) == [[60, 16.0, 2.0, 100.0, False], [60, 18.0, 2.0, 90, False],
+                                  [64, 16.0, 2.0, 80.0, False]]
+    backup = data["undo"].split("backup=")[1].rstrip(").")[1:-1]
+    data, error = _call(server, "set_clip_notes", backup=backup)
+    assert not error and sorted(n[:2] for n in live.notes) == [[55, 16.0], [60, 18.0], [64, 16.0]]
+    assert "notes" not in _call(server, "list_snapshots")[0]["snapshots"]   # backups do not pose as snapshots
+
+    data, error = _call(server, "set_clip_notes", track="t0", notes=[{"pitch": "H3", "start": 0, "duration": 1}])
+    assert error and "Unknown note" in data["error"]
+    assert [br._note_number(n) for n in ("C3", "Bb1", "C-2", "Cb3", "B#2", "f#2")] == [60, 46, 0, 59, 60, 54]

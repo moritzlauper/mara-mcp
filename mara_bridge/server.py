@@ -46,6 +46,8 @@ Spectra against a reference: `spectrum` with compare_to. `load_references` makes
 A reference is a stereo master: its kick, snare, hats and bass are read from their timing, its vocals and music
 cannot be separated, say so instead of guessing. Loudness: limiter/clipper on Main, about 5 dB of gain reduction
 at most, check true peak and PLR against the reference. Recordings play audibly.
+MIDI: `get_clip_notes` reads a MIDI track's notes and the chords they form, `set_clip_notes` rewrites a range (e.g.
+wrong chords from «Convert Harmony to MIDI»); keep the rhythm, change pitches, and read the result back.
 Numbers are decision support, not taste: tell the user what you changed and why, and let them listen."""
 
 
@@ -237,6 +239,94 @@ class Bridge:
         kw = {k: v for k, v in (("play", play), ("time", time_beats), ("loop_start", loop_start),
                                 ("loop_length", loop_length), ("loop", loop)) if v is not None}
         return self.live.transport(**kw)
+
+    # ── MIDI notes ──────────────────────────────────────────────────────────
+    def _notes_request(self, cmd: str, **kw):
+        """A note command; an older or just updated remote script gets one «reload» before giving up."""
+        try:
+            return self.live.request(cmd, **kw)
+        except Exception as e:
+            if "unknown command" not in str(e):
+                raise BridgeError(str(e))
+        try:
+            self.live.request("reload")
+            return self.live.request(cmd, **kw)
+        except Exception as e:
+            if "unknown command" in str(e):
+                raise BridgeError("The remote script in Live has no note commands yet. Run `mara-mcp setup` (or "
+                                  "update MARA), then select the control surface again or restart Live.")
+            raise BridgeError(str(e))
+
+    def get_clip_notes(self, track: str, start_beat: float | None = None, end_beat: float | None = None,
+                       slot: int | None = None, chords: bool = True) -> dict:
+        state = self._state()
+        t = self._track(state, track)
+        kw = {"track": t["key"]}
+        if slot is not None:
+            kw["slot"] = int(slot)
+        if start_beat is not None:
+            kw["start"] = float(start_beat)
+        if end_beat is not None:
+            kw["end"] = float(end_beat)
+        res = self._notes_request("clip_notes", **kw)
+        clips = []
+        for c in res["clips"]:
+            notes = c.pop("notes")
+            entry = {**c, "count": len(notes), "columns": ["pitch", "name", "start", "duration", "velocity"],
+                     "notes": [[p, _note_name(p), s, d, v] + (["muted"] if m else []) for p, s, d, v, m in notes]}
+            if chords:
+                entry["chords"] = _chords([n for n in notes if not n[4]])
+            clips.append(entry)
+        return {"track": t["name"], "key": t["key"], "time": "clip beats" if slot is not None else "song beats",
+                "clips": clips, "names": "Ableton note names: C3 = MIDI 60"}
+
+    def set_clip_notes(self, track: str | None = None, notes: list | None = None, start_beat: float | None = None,
+                       end_beat: float | None = None, slot: int | None = None, keep: bool = False,
+                       backup: str | None = None) -> dict:
+        if backup:
+            try:
+                saved = json.loads(Path(backup).expanduser().read_text())
+            except (OSError, ValueError) as e:
+                raise BridgeError(f"Cannot read the backup {backup}: {e}")
+            track, notes, slot = saved["track"], saved["notes"], saved.get("slot")
+            start_beat, end_beat, keep = saved["start_beat"], saved["end_beat"], False
+        if track is None:
+            raise BridgeError("Which track? Give track (key from get_set or its name).")
+        state = self._state()
+        t = self._track(state, track)
+        parsed = []
+        for n in notes or []:
+            if isinstance(n, dict):
+                pitch, start, length, velocity = n.get("pitch"), n.get("start"), n.get("duration"), n.get("velocity")
+            elif isinstance(n, (list, tuple)) and len(n) >= 3:
+                pitch, start, length = n[0], n[1], n[2]
+                velocity = n[3] if len(n) > 3 else None
+            else:
+                raise BridgeError(f"A note needs pitch, start and duration: {n}")
+            if pitch is None or start is None or length is None:
+                raise BridgeError(f"A note needs pitch, start and duration: {n}")
+            parsed.append([_note_number(pitch), float(start), float(length),
+                           100.0 if velocity is None else float(velocity)])
+        if not parsed and (start_beat is None or end_beat is None):
+            raise BridgeError("Give notes, or start_beat and end_beat to clear that range.")
+        lo = float(start_beat) if start_beat is not None else min(n[1] for n in parsed)
+        hi = float(end_beat) if end_beat is not None else max(n[1] + n[2] for n in parsed)
+        if hi <= lo:
+            raise BridgeError("end_beat must be after start_beat.")
+        kw = {"track": t["key"], "start": lo, "end": hi, **({"slot": int(slot)} if slot is not None else {})}
+        before = self._notes_request("clip_notes", **kw)
+        folder = self._dir(state) / "notes"
+        folder.mkdir(parents=True, exist_ok=True)
+        saved_to = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{t['key']}.json"
+        saved_to.write_text(json.dumps({"track": t["key"], "name": t["name"], "start_beat": lo, "end_beat": hi,
+                                        "slot": slot, "notes": [n[:4] for c in before["clips"] for n in c["notes"]]}))
+        res = self._notes_request("set_clip_notes", notes=parsed, keep=bool(keep), **kw)
+        out = {"track": t["name"], "range_beats": [lo, hi], "removed": res["removed"], "added": res["added"]}
+        if res.get("outside_clips"):
+            out["outside_clips"] = res["outside_clips"]
+            out["note"] = "These notes start outside every MIDI clip and were not created; extend or add a clip in Live."
+        out["undo"] = f"Cmd/Ctrl+Z in Live, or set_clip_notes(backup={str(saved_to)!r})."
+        return out
 
     def listen(self, seconds: float | None = None, start_beat: float | None = None, bars: float | None = None,
                tracks_detail: bool = True) -> dict:
@@ -797,6 +887,53 @@ class Bridge:
             pass
 
 
+NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+_PITCH_CLASS = {"C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3, "E": 4, "Fb": 4, "E#": 5, "F": 5, "F#": 6,
+                "Gb": 6, "G": 7, "G#": 8, "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11, "Cb": -1, "B#": 12}
+
+
+def _note_name(pitch: int) -> str:
+    """Ableton's naming: MIDI 60 = C3."""
+    return f"{NOTE_NAMES[pitch % 12]}{pitch // 12 - 2}"
+
+
+def _note_number(note) -> int:
+    """MIDI number from an int or an Ableton note name (C3 = 60, F#2, Bb1, C-2 = 0)."""
+    if isinstance(note, (int, float)) and not isinstance(note, bool):
+        n = int(note)
+    else:
+        m = re.fullmatch(r"\s*([A-Ga-g][#b]?)(-?\d+)\s*", str(note))
+        name = m and m.group(1)[0].upper() + m.group(1)[1:]
+        if not m or name not in _PITCH_CLASS:
+            raise BridgeError(f"Unknown note {note!r}: use a MIDI number or a name like C3 (= 60), F#2, Bb1.")
+        n = _PITCH_CLASS[name] + (int(m.group(2)) + 2) * 12
+    if not 0 <= n <= 127:
+        raise BridgeError(f"Note {note!r} is outside MIDI 0–127.")
+    return n
+
+
+def _chords(notes: list, limit: int = 256) -> list:
+    """Notes that start together (within 1/32 note), as names and pitch classes, in time order."""
+    groups: list[dict] = []
+    for p, start, dur, *_ in sorted(notes, key=lambda n: (n[1], n[0])):
+        if groups and start - groups[-1]["at"] <= 0.125:
+            g = groups[-1]
+        else:
+            g = {"at": start, "pitches": [], "until": start}
+            groups.append(g)
+        g["pitches"].append(p)
+        g["until"] = max(g["until"], start + dur)
+    out = []
+    for g in groups[:limit]:
+        ps = sorted(set(g["pitches"]))
+        classes = sorted({p % 12 for p in ps}, key=lambda c: (c - ps[0]) % 12)
+        out.append({"at": g["at"], "until": round(g["until"], 4), "notes": " ".join(_note_name(p) for p in ps),
+                    "pitch_classes": " ".join(NOTE_NAMES[c] for c in classes)})
+    if len(groups) > limit:
+        out.append({"note": f"{len(groups) - limit} more onsets left out; narrow start_beat/end_beat."})
+    return out
+
+
 def _rms_crest(frames, gain_db: float) -> dict:
     """Stereo RMS (mean of L² and R² = M² + S²) and the typical crest factor of the 100 ms frames."""
     from mixmatch.analysis import SILENCE
@@ -963,6 +1100,26 @@ TOOLS = [
       "knee_db": {"type": "number"}, "dry_wet": {"type": "number", "description": "percent"},
       "model": {"type": "string", "enum": ["peak", "rms", "expand"]}, "on": {"type": "boolean"},
       "device": {"type": "integer"}}),
+    ("get_clip_notes", "MIDI notes of a track: its arrangement clips in song beats (optionally only "
+                       "start_beat–end_beat), or the session clip in `slot` in clip beats. Each note [pitch, name, "
+                       "start, duration, velocity] with Ableton names (C3 = 60); `chords` lists the notes that start "
+                       "together, for reading the harmony.",
+     {"track": _TRACK, "start_beat": {"type": "number"}, "end_beat": {"type": "number"},
+      "slot": {"type": "integer", "description": "Session View clip slot (0-based) instead of the arrangement"},
+      "chords": {"type": "boolean", "default": True}}),
+    ("set_clip_notes", "Rewrite MIDI notes, e.g. to correct chords: every note that starts in start_beat–end_beat "
+                       "(default: the span of the given notes) is replaced by `notes`; keep=true adds instead. Times "
+                       "as get_clip_notes gives them (song beats, or clip beats with slot). pitch: MIDI number or "
+                       "Ableton name (C3 = 60, F#2, Bb1). Each note goes into the arrangement clip it starts in; "
+                       "notes outside every clip are reported, not created. One undo step in Live; the old notes "
+                       "are saved, and `backup` with that file writes them back.",
+     {"track": _TRACK, "start_beat": {"type": "number"}, "end_beat": {"type": "number"},
+      "slot": {"type": "integer"}, "keep": {"type": "boolean", "default": False},
+      "backup": {"type": "string", "description": "File from an earlier set_clip_notes: restore those notes"},
+      "notes": {"type": "array", "items": {"type": "object", "properties": {
+          "pitch": {"anyOf": [{"type": "integer"}, {"type": "string"}]}, "start": {"type": "number"},
+          "duration": {"type": "number"}, "velocity": {"type": "number", "default": 100}},
+          "required": ["pitch", "start", "duration"]}}}),
     ("add_taps", "Put the " + TAP + " measurement device on every track, group, return and Main that lacks one.",
      {}),
     ("snapshot", "Save every parameter of the set under a name.", {"name": {"type": "string"}}),
@@ -971,7 +1128,7 @@ TOOLS = [
     ("list_snapshots", "Saved snapshots of this set.", {}),
 ]
 
-_REQUIRED = {"mixer": ["track"], "eq": ["track", "bands"], "compressor": ["track"], "set_parameters": ["changes"], "add_device": ["track", "name"], "remove_device": ["track", "device"],
+_REQUIRED = {"get_clip_notes": ["track"], "mixer": ["track"], "eq": ["track", "bands"], "compressor": ["track"], "set_parameters": ["changes"], "add_device": ["track", "name"], "remove_device": ["track", "device"],
              "record_and_compare": ["start_beat"]}
 
 
